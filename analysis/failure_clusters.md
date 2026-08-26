@@ -1,70 +1,35 @@
-# Failure Cluster Analysis — Phase A
+# Phase A — Failure Cluster Analysis
 
-**Sinh viên:** [Họ Tên]  
-**Ngày:** [Ngày làm lab]
+## Scores by distribution
 
----
+| Distribution | Count | Faithfulness | Answer relevancy | Context precision | Context recall | Avg |
+|---|---:|---:|---:|---:|---:|---:|
+| factual | 20 | 0.883 | 0.787 | 0.925 | 0.900 | 0.874 |
+| multi_hop | 20 | 0.431 | 0.669 | 0.908 | 0.787 | 0.699 |
+| adversarial | 10 | 0.900 | 0.754 | 0.967 | 0.650 | 0.818 |
 
-## 1. Aggregate RAGAS Scores theo Distribution
+## Failure matrix
 
-| Metric | factual | multi_hop | adversarial |
-|---|---|---|---|
-| faithfulness | ? | ? | ? |
-| answer_relevancy | ? | ? | ? |
-| context_precision | ? | ? | ? |
-| context_recall | ? | ? | ? |
-| **avg_score** | ? | ? | ? |
+| Worst metric | factual | multi_hop | adversarial |
+|---|---:|---:|---:|
+| faithfulness | 3 | 13 | 1 |
+| context_recall | 1 | 2 | 8 |
+| context_precision | 3 | 1 | 0 |
+| answer_relevancy | 13 | 4 | 1 |
 
----
+## Insight
 
-## 2. Bottom 10 Questions
+Distribution 'factual' có nhiều failure nhất; 'answer_relevancy' là worst metric xuất hiện nhiều nhất. Suggested fix: Improve prompt template.
 
-| Rank | Distribution | Question | avg_score | worst_metric |
-|---|---|---|---|---|
-| 1 | | | | |
-| 2 | | | | |
-| ... | | | | |
+## Bottom 10
 
----
-
-## 3. Failure Cluster Matrix
-
-*(Mỗi ô = số câu có worst_metric = row, thuộc distribution = col)*
-
-| worst_metric | factual | multi_hop | adversarial | Total |
-|---|---|---|---|---|
-| faithfulness | | | | |
-| answer_relevancy | | | | |
-| context_precision | | | | |
-| context_recall | | | | |
-
----
-
-## 4. Dominant Failure Analysis
-
-**Dominant distribution:** [factual / multi_hop / adversarial]  
-**Dominant metric:** [faithfulness / answer_relevancy / context_precision / context_recall]
-
-**Lý do phân tích:**
-
-> [Viết 3-5 câu giải thích tại sao distribution này hay bị failure, 
->  tại sao metric này thấp nhất trong corpus HR policy tiếng Việt]
-
----
-
-## 5. Suggested Fixes
-
-| Metric yếu | Root cause | Suggested fix |
-|---|---|---|
-| faithfulness | LLM hallucinating | |
-| context_recall | Missing relevant chunks | |
-| context_precision | Too many irrelevant chunks | |
-| answer_relevancy | Answer doesn't match question | |
-
----
-
-## 6. Nhận xét về Adversarial Distribution
-
-> [So sánh avg_score của adversarial vs factual vs multi_hop.
->  Pipeline có bị "nhầm" bởi version conflicts (v2023 vs v2024) không?
->  Câu nào trong bottom 10 rơi vào adversarial? Tại sao?]
+1. **Q39 [multi_hop]** — avg=0.1250, worst=faithfulness. LLM hallucinating → Tighten system prompt, lower temperature
+2. **Q50 [adversarial]** — avg=0.3333, worst=faithfulness. LLM hallucinating → Tighten system prompt, lower temperature
+3. **Q9 [factual]** — avg=0.3750, worst=faithfulness. LLM hallucinating → Tighten system prompt, lower temperature
+4. **Q33 [multi_hop]** — avg=0.3750, worst=faithfulness. LLM hallucinating → Tighten system prompt, lower temperature
+5. **Q5 [factual]** — avg=0.3883, worst=faithfulness. LLM hallucinating → Tighten system prompt, lower temperature
+6. **Q26 [multi_hop]** — avg=0.5236, worst=faithfulness. LLM hallucinating → Tighten system prompt, lower temperature
+7. **Q21 [multi_hop]** — avg=0.5833, worst=answer_relevancy. Answer doesn't match question → Improve prompt template
+8. **Q22 [multi_hop]** — avg=0.5833, worst=answer_relevancy. Answer doesn't match question → Improve prompt template
+9. **Q24 [multi_hop]** — avg=0.5838, worst=faithfulness. LLM hallucinating → Tighten system prompt, lower temperature
+10. **Q31 [multi_hop]** — avg=0.6220, worst=faithfulness. LLM hallucinating → Tighten system prompt, lower temperature
