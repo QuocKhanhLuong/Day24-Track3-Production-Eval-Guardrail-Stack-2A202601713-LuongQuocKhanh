@@ -1,4 +1,4 @@
-# ── Day 18 dependencies (unchanged) ──────────────────────────────────────────
+# ── Day 18 dependencies ───────────────────────────────────────────────────────
 pypdf>=4.0
 python-dotenv>=1.0
 underthesea>=6.8
@@ -12,14 +12,17 @@ langchain-openai>=0.1,<0.2
 datasets>=2.19
 openai>=1.30
 
-# ── Day 24 new: LLM Judge ────────────────────────────────────────────────────
-scipy>=1.11                      # Cohen's κ calculation
+# ── Day 24: LLM Judge ────────────────────────────────────────────────────────
+scipy>=1.11
 
-# ── Day 24 new: Guardrails ───────────────────────────────────────────────────
-presidio-analyzer>=2.2           # PII detection engine
-presidio-anonymizer>=2.2         # PII anonymization
-spacy>=3.7                       # Required by presidio-analyzer
-nemoguardrails>=0.9              # NeMo Guardrails (topic + content rails via LLM API)
+# ── Day 24: Guardrails ───────────────────────────────────────────────────────
+presidio-analyzer>=2.2
+presidio-anonymizer>=2.2
+spacy>=3.7
+nemoguardrails>=0.9
+
+# ── Lab validation ────────────────────────────────────────────────────────────
+pytest>=8.0
 
 # After pip install, run:
 #   python -m spacy download en_core_web_lg
