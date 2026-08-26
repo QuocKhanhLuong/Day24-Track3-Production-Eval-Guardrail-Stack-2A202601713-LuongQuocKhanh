@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import HUMAN_LABELS_PATH, JUDGE_MODEL, OPENAI_API_KEY, TEST_SET_PATH
@@ -54,11 +55,13 @@ def _normalise_judge_payload(payload: dict) -> dict:
     }
 
 
+@lru_cache(maxsize=128)
 def pairwise_judge(question: str, answer_a: str, answer_b: str) -> dict:
     """Compare A vs B using accuracy, completeness and conciseness.
 
     If no API key is available, return an explicit tie instead of faking a model
     preference; this keeps unit tests deterministic while real lab runs use the LLM.
+    The small cache avoids paying for identical repeated judge calls in tests.
     """
     if not OPENAI_API_KEY:
         return {
@@ -79,6 +82,7 @@ Answer B:
 
 Đánh giá dựa trên 3 tiêu chí: độ chính xác, đầy đủ, súc tích.
 Không ưu tiên câu trả lời vì vị trí hoặc độ dài.
+Không yêu cầu giải thích dài nếu câu trả lời ngắn đã trả lời đúng toàn bộ phần được hỏi.
 Chỉ trả JSON theo schema:
 {{"winner":"A|B|tie","reasoning":"giải thích ngắn gọn","scores":{{"A":0.0,"B":0.0}}}}
 """
@@ -122,6 +126,12 @@ def swap_and_average(question: str, answer_a: str, answer_b: str) -> JudgeResult
     final_winner = pass1["winner"] if position_consistent else "tie"
 
     raw_scores2 = pass2_raw.get("scores", {})
+    pass2_reasoning = pass2_raw.get("reasoning", "")
+    if pass2_reasoning:
+        pass2_reasoning = (
+            "[raw swapped order: A=original B, B=original A] " + pass2_reasoning
+        )
+
     return JudgeResult(
         question=question,
         answer_a=answer_a,
@@ -130,7 +140,7 @@ def swap_and_average(question: str, answer_a: str, answer_b: str) -> JudgeResult
         winner_pass2=winner_pass2,
         final_winner=final_winner,
         reasoning_pass1=pass1.get("reasoning", ""),
-        reasoning_pass2=pass2_raw.get("reasoning", ""),
+        reasoning_pass2=pass2_reasoning,
         position_consistent=position_consistent,
         scores_pass1=pass1.get("scores", {}),
         scores_pass2={
@@ -214,7 +224,9 @@ def bias_report(judge_results: list[JudgeResult]) -> dict:
     }
 
 
-def _binary_quality_judge(question: str, model_answer: str, reference_answer: str) -> tuple[int, str]:
+def _binary_quality_judge(
+    question: str, model_answer: str, reference_answer: str
+) -> tuple[int, str]:
     """Judge whether one model answer is acceptable against a reference answer."""
     if not OPENAI_API_KEY:
         return 0, "No OPENAI_API_KEY; binary quality judge not executed."
@@ -230,8 +242,10 @@ def _binary_quality_judge(question: str, model_answer: str, reference_answer: st
                     "role": "system",
                     "content": (
                         "Bạn là evaluator RAG. So model_answer với reference_answer. "
-                        "Chấm label=1 nếu câu trả lời đúng về nội dung cốt lõi và đủ để trả lời câu hỏi; "
-                        "label=0 nếu sai, thiếu chi tiết quyết định, dùng policy cũ hoặc mâu thuẫn reference. "
+                        "Chấm label=1 nếu model_answer trả lời đúng toàn bộ thông tin mà câu hỏi yêu cầu; "
+                        "label=0 nếu sai, thiếu chi tiết quyết định được hỏi, dùng policy cũ hoặc mâu thuẫn reference. "
+                        "Không phạt câu trả lời chỉ vì ngắn hơn reference. Không yêu cầu giải thích phép tính, "
+                        "nguồn hoặc chi tiết phụ nếu câu hỏi không yêu cầu và kết quả cốt lõi đã đúng. "
                         "Chỉ trả JSON."
                     ),
                 },
@@ -256,13 +270,59 @@ def _binary_quality_judge(question: str, model_answer: str, reference_answer: st
         return 0, f"Judge API unavailable: {type(exc).__name__}"
 
 
-def _write_bias_report(kappa: float, bias: dict, labelled_rows: list[dict], path: str = "analysis/bias_report.md") -> None:
+def _build_pairwise_cases(
+    human_data: list[dict], references: dict[int, str], demo_result: JudgeResult
+) -> list[JudgeResult]:
+    """Build five real pairwise cases for bias measurement.
+
+    Keep the canonical current-vs-old-policy demo, then add four cases grounded in
+    the human-labelled set. Candidate/reference orientation alternates so the
+    report is not confounded by always placing the longer reference in one slot.
+    """
+    results = [demo_result]
+    for idx, item in enumerate(human_data[:4]):
+        qid = int(item["question_id"])
+        candidate = str(item["model_answer"])
+        reference = references.get(qid, "")
+        if not reference:
+            continue
+
+        if idx % 2 == 0:
+            answer_a, answer_b = candidate, reference
+        else:
+            answer_a, answer_b = reference, candidate
+
+        results.append(
+            swap_and_average(str(item["question"]), answer_a, answer_b)
+        )
+
+    if len(results) < 5:
+        raise RuntimeError(
+            f"Need at least 5 pairwise cases for bias analysis, got {len(results)}"
+        )
+    return results[:5]
+
+
+def _write_bias_report(
+    kappa: float,
+    bias: dict,
+    labelled_rows: list[dict],
+    pairwise_results: list[JudgeResult] | None = None,
+    path: str = "analysis/bias_report.md",
+) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    agreement = "substantial" if kappa > 0.6 else "moderate-or-lower"
+    if kappa > 0.8:
+        agreement = "almost perfect"
+    elif kappa > 0.6:
+        agreement = "substantial"
+    else:
+        agreement = "moderate-or-lower"
+
     lines = [
         "# Phase B — LLM-as-Judge Bias Report",
         "",
         f"- Cohen's κ: **{kappa:.3f}** ({agreement})",
+        f"- Pairwise cases: **{bias['total_judged']}**",
         f"- Position bias rate: **{bias['position_bias_rate']:.3f}**",
         f"- Verbosity bias: **{bias['verbosity_bias']:.3f}**",
         f"- Interpretation: {bias['interpretation']}",
@@ -278,13 +338,34 @@ def _write_bias_report(kappa: float, bias: dict, labelled_rows: list[dict], path
             f"| {row['question_id']} | {row['human_label']} | {row['judge_label']} | "
             f"{'yes' if row['human_label'] == row['judge_label'] else 'no'} | {reasoning[:180]} |"
         )
+
+    if pairwise_results:
+        lines += [
+            "",
+            "## Pairwise swap-and-average cases",
+            "",
+            "`winner_pass2` below is already mapped back to the original A/B space.",
+            "The pass-2 reasoning keeps an explicit raw-swapped-order note for auditability.",
+            "",
+            "| # | Question | Pass 1 | Pass 2 mapped | Final | Position consistent |",
+            "|---:|---|:---:|:---:|:---:|:---:|",
+        ]
+        for idx, result in enumerate(pairwise_results, start=1):
+            question = result.question.replace("|", "\\|").replace("\n", " ")
+            lines.append(
+                f"| {idx} | {question[:120]} | {result.winner_pass1} | "
+                f"{result.winner_pass2} | {result.final_winner} | "
+                f"{'yes' if result.position_consistent else 'no'} |"
+            )
+
     lines += [
         "",
         "## Bias interpretation",
         "",
         "Swap-and-average converts pass 2 back to the original A/B space before consensus. "
         "A disagreement is recorded as a tie instead of silently trusting the first position. "
-        "Verbosity bias is reported separately because a longer answer can still be wrong.",
+        "Verbosity bias is reported separately because a longer answer can still be wrong. "
+        "The metric is computed over five pairwise cases rather than a single demo case.",
     ]
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
@@ -301,6 +382,8 @@ def main() -> None:
     with open(TEST_SET_PATH, encoding="utf-8") as f:
         test_set = json.load(f)
     references = {int(item["id"]): str(item["ground_truth"]) for item in test_set}
+
+    pairwise_results = _build_pairwise_cases(human_data, references, demo_result)
 
     labelled_rows = []
     judge_labels: list[int] = []
@@ -327,7 +410,7 @@ def main() -> None:
         )
 
     kappa = cohen_kappa(judge_labels, human_labels)
-    bias = bias_report([demo_result])
+    bias = bias_report(pairwise_results)
 
     os.makedirs("reports", exist_ok=True)
     report = {
@@ -337,14 +420,16 @@ def main() -> None:
         "judge_labels": judge_labels,
         "labelled_cases": labelled_rows,
         "bias": bias,
-        "pairwise_cases": [asdict(demo_result)],
+        "pairwise_count": len(pairwise_results),
+        "pairwise_cases": [asdict(result) for result in pairwise_results],
     }
     with open("reports/judge_results.json", "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
-    _write_bias_report(kappa, bias, labelled_rows)
+    _write_bias_report(kappa, bias, labelled_rows, pairwise_results)
 
     print(f"Pairwise demo final winner: {demo_result.final_winner}")
-    print(f"Position consistent: {demo_result.position_consistent}")
+    print(f"Pairwise cases evaluated: {len(pairwise_results)}")
+    print(f"Position-consistent cases: {sum(r.position_consistent for r in pairwise_results)}/{len(pairwise_results)}")
     print(f"Cohen's κ: {kappa:.3f}")
     print(f"Bias report: {bias}")
     print("Saved reports/judge_results.json and analysis/bias_report.md")
