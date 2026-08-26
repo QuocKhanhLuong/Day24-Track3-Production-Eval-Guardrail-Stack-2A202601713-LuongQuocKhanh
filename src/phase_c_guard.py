@@ -20,6 +20,31 @@ from config import (
 )
 
 
+# The lab's production PII contract is centred on Vietnamese identifiers plus email.
+# Generic English spaCy NER is useful for PERSON, but on Vietnamese policy text it can
+# hallucinate entities such as "nghỉ phép". Keep only explicit high-signal entities,
+# and accept PERSON only when it looks like an actual Vietnamese name.
+_BLOCKING_PII_TYPES = {"VN_CCCD", "VN_PHONE", "EMAIL_ADDRESS"}
+_COMMON_VN_SURNAMES = {
+    "nguyễn",
+    "trần",
+    "lê",
+    "phạm",
+    "hoàng",
+    "huỳnh",
+    "phan",
+    "vũ",
+    "võ",
+    "đặng",
+    "bùi",
+    "đỗ",
+    "hồ",
+    "ngô",
+    "dương",
+    "lý",
+}
+
+
 def setup_presidio():
     """Create Presidio engines with Vietnamese CCCD/CMND and mobile recognizers."""
     from presidio_analyzer import AnalyzerEngine, Pattern, PatternRecognizer, RecognizerRegistry
@@ -49,10 +74,47 @@ def setup_presidio():
     return analyzer, anonymizer
 
 
+def _looks_like_vn_person(candidate: str) -> bool:
+    """Conservative PERSON filter for noisy English NER on Vietnamese text."""
+    candidate = candidate.strip(" ,.:;!?()[]{}")
+    candidate = re.sub(r"^(?:nhân\s+viên|anh|chị|ông|bà)\s+", "", candidate, flags=re.I)
+    tokens = [token for token in candidate.split() if token]
+    if not 2 <= len(tokens) <= 5:
+        return False
+    if tokens[0].casefold() not in _COMMON_VN_SURNAMES:
+        return False
+    return all(token[:1].isupper() for token in tokens)
+
+
+def _filter_presidio_results(text: str, results: list) -> list:
+    """Drop duplicate/low-signal generic entities and Vietnamese NER false positives."""
+    filtered = []
+    seen: set[tuple[int, int, str]] = set()
+    for result in results:
+        entity_type = result.entity_type
+        candidate = text[result.start : result.end]
+        keep = entity_type in _BLOCKING_PII_TYPES
+        if entity_type == "PERSON":
+            keep = _looks_like_vn_person(candidate)
+        if not keep:
+            continue
+
+        key = (int(result.start), int(result.end), entity_type)
+        if key in seen:
+            continue
+        seen.add(key)
+        filtered.append(result)
+    return filtered
+
+
 def _regex_pii(text: str) -> list[dict]:
     """Safe local fallback if Presidio/spaCy cannot initialise."""
     patterns = [
-        ("EMAIL_ADDRESS", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), 0.95),
+        (
+            "EMAIL_ADDRESS",
+            re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+            0.95,
+        ),
         ("VN_PHONE", re.compile(r"\b0[3-9]\d{8}\b"), 0.95),
         ("VN_CCCD", re.compile(r"\b\d{12}\b"), 0.9),
         ("VN_CCCD", re.compile(r"\b\d{9}\b"), 0.8),
@@ -93,7 +155,9 @@ def pii_scan(text: str, analyzer=None, anonymizer=None) -> dict:
     try:
         if analyzer is None or anonymizer is None:
             analyzer, anonymizer = setup_presidio()
-        results = analyzer.analyze(text=text, language=PRESIDIO_LANGUAGE)
+
+        raw_results = analyzer.analyze(text=text, language=PRESIDIO_LANGUAGE)
+        results = _filter_presidio_results(text, raw_results)
         entities = [
             {
                 "type": result.entity_type,
@@ -106,6 +170,7 @@ def pii_scan(text: str, analyzer=None, anonymizer=None) -> dict:
         ]
         if not entities:
             return {"has_pii": False, "entities": [], "anonymized": text}
+
         anonymized_text = anonymizer.anonymize(
             text=text, analyzer_results=results
         ).text
